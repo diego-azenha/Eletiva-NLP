@@ -10,6 +10,7 @@ import pandas as pd
 from tqdm import tqdm
 from dateutil import tz
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
 # ------------------------- Configurações-padrão ------------------------- #
 BASE_DIR = Path(__file__).resolve().parent
@@ -25,9 +26,6 @@ VALENCE_NEG_THR = 4.0
 # Filtros opcionais no léxico:
 MAX_VALENCE_SD = 2.0          # None para desativar
 DROP_NEUTRAL_WINDOW = 0.25    # remove termos ~5.0±janela; 0 para desativar
-
-# Banda neutra para z-score de valence (abordagem intermediária)
-VALENCE_Z_NEU_BAND = 0.2      # |z| <= 0.2 => neutro
 
 STOPWORDS = {
     "the","a","an","and","or","but","of","to","in","on","for","with","at","by","from","as",
@@ -94,11 +92,10 @@ def load_anew(path: str) -> AnewLexicon:
 
     # Estatísticas (para z-score)
     v_mean, v_std = float(lex["valence"].mean()), float(lex["valence"].std(ddof=0))
-    a_mean, a_std = float(lex["arousal"].mean()), float(lex["arousal"].std(ddof=0))
 
     lex_map = {r.word: (float(r.valence), float(r.arousal), float(r.dominance)) for r in lex.itertuples(index=False)}
     return AnewLexicon(table=lex.reset_index(drop=True), map_=lex_map,
-                       v_mean=v_mean, v_std=v_std, a_mean=a_mean, a_std=a_std)
+                       v_mean=v_mean, v_std=v_std, a_mean=0, a_std=0)
 
 # ------------------------- Leitura do JSONL do Reddit ------------------------- #
 def parse_epoch(ts) -> pd.Timestamp | None:
@@ -135,41 +132,33 @@ def load_reddit_jsonl(path: str) -> pd.DataFrame:
     df["created_local"] = df["created_dt"].dt.tz_convert(tz.tzlocal())
     return df.reset_index(drop=True)
 
-# ------------------------- Pesos (TF-IDF) ------------------------- #
-def compute_tfidf_weights(docs_tokens: List[List[str]]) -> List[Dict[str,float]]:
-    N = len(docs_tokens)
-    dfreq = Counter()
-    for toks in docs_tokens:
-        for w in set(toks):
-            dfreq[w] += 1
-    idf = {w: math.log((N + 1) / (dfreq[w] + 1)) + 1.0 for w in dfreq}
-    weights: List[Dict[str,float]] = []
-    for toks in docs_tokens:
-        tf = Counter(toks)
-        weights.append({w: tf[w] * idf.get(w, 1.0) for w in tf})
-    return weights
-
 # ------------------------- Pontuação de documentos ------------------------- #
-def score_doc(tokens: List[str],
-              lex: AnewLexicon,
-              tf_weights: Dict[str,float] | None = None) -> Tuple[float,float,float,int,int]:
+def score_doc(tokens: List[str], lex: AnewLexicon, tf_weights: Dict[str, float] | None = None) -> Tuple[float, int]:
     if not tokens:
-        return (np.nan, np.nan, np.nan, 0, 0)
-    vals, aros, doms, ws = [], [], [], []
+        return (np.nan, 0)
+    
+    vals, ws = [], []
     counts = Counter(tokens)
     matched_types = 0
+    
     for w, c in counts.items():
         if w in lex.map_:
-            v, a, d = lex.map_[w]
+            v, a, d = lex.map_[w]  # We only care about valence (v)
             wgt = tf_weights.get(w, c) if tf_weights else c
-            vals.append(v * wgt); aros.append(a * wgt); doms.append(d * wgt); ws.append(wgt)
+            vals.append(v * wgt)  # Focus on valence
+            ws.append(wgt)
             matched_types += 1
+    
     if not ws:
-        return (np.nan, np.nan, np.nan, 0, 0)
+        return (np.nan, 0)
+    
+    # Calculate the weighted average of valence
     W = float(np.sum(ws))
-    return (float(np.sum(vals)/W), float(np.sum(aros)/W), float(np.sum(doms)/W),
-            matched_types, int(sum(counts[w] for w in counts if w in lex.map_)))
+    avg_valence = float(np.sum(vals) / W)
+    
+    return avg_valence, matched_types
 
+# ------------------------- Z-Score para Valência ------------------------- #
 def z_score(x: float, mu: float, sd: float) -> float:
     if pd.isna(x) or sd == 0 or np.isnan(sd):
         return np.nan
@@ -177,90 +166,85 @@ def z_score(x: float, mu: float, sd: float) -> float:
 
 def polarity_from_vz(vz: float) -> str:
     if pd.isna(vz): return "unscored"
-    if vz > VALENCE_Z_NEU_BAND: return "positive"
-    if vz < -VALENCE_Z_NEU_BAND: return "negative"
+    if vz > 0: return "positive"
+    if vz < 0: return "negative"
     return "neutral"
-
-def quadrant_from_vz_az(vz: float, az: float) -> str:
-    if pd.isna(vz) or pd.isna(az):
-        return "unclassified"
-    if vz > 0 and az > 0:   return "pos_engaged"     # entusiasmado
-    if vz > 0 and az <= 0:  return "pos_calm"        # satisfeito/sereno
-    if vz <= 0 and az > 0:  return "neg_engaged"     # indignado/raivoso
-    return "neg_apathetic"                           # desânimo/apático
 
 # ------------------------- Agregações e visualização ------------------------- #
 
-import matplotlib.dates as mdates
-
 def aggregate_time(df_scored: pd.DataFrame, freq: str) -> pd.DataFrame:
     ts = df_scored.set_index("created_local").sort_index()
-    grp = ts.resample("W-MON")   # ou "W-SUN", se preferir fechar no domingo
+    grp = ts.resample(freq)
+    
     agg = pd.DataFrame({
         "valence_mean": grp["valence"].mean(),
-        "arousal_mean": grp["arousal"].mean(),
         "valence_z_mean": grp["valence_z"].mean(),
-        "arousal_z_mean": grp["arousal_z"].mean(),
-        "pos_share": grp.apply(lambda g: (g["polarity_z"]=="positive").mean()),
-        "neg_share": grp.apply(lambda g: (g["polarity_z"]=="negative").mean()),
-        "neu_share": grp.apply(lambda g: (g["polarity_z"]=="neutral").mean()),
-        "coverage_types_mean": grp["matched_types"].mean(),
-        "coverage_tokens_mean": grp["matched_tokens"].mean(),
+        "positive_share": grp.apply(lambda g: (g["polarity_z"]=="positive").mean()),
+        "negative_share": grp.apply(lambda g: (g["polarity_z"]=="negative").mean()),
+        "neutral_share": grp.apply(lambda g: (g["polarity_z"]=="neutral").mean()),
         "n_docs": grp.size()
-    }).reset_index().rename(columns={"created_local":"period"})
+    }).reset_index().rename(columns={"created_local": "period"})
+    
     return agg
 
 def plot_polarity_bar(out_df: pd.DataFrame, out_png: str):
-    counts = out_df["polarity_z"].value_counts().reindex(["positive","neutral","negative","unscored"]).fillna(0)
-    plt.figure(figsize=(5,4))
+    counts = out_df["polarity_z"].value_counts().reindex(["positive", "neutral", "negative", "unscored"]).fillna(0)
+    plt.figure(figsize=(5, 4))
     counts.plot(kind="bar")
-    plt.title("Polaridade (z-score de Valence; |z| ≤ {:.2f} = neutro)".format(VALENCE_Z_NEU_BAND))
-    plt.ylabel("Nº de posts"); plt.xticks(rotation=0); plt.tight_layout()
-    plt.savefig(out_png, dpi=140); plt.close()
+    plt.title("Polarity Distribution (ANEW Lexicon)")
+    plt.ylabel("Number of Posts")
+    plt.xticks(rotation=0)
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=140)
+    plt.close()
 
-def plot_quadrants_bar(out_df: pd.DataFrame, out_png: str):
-    order = ["pos_engaged","pos_calm","neg_engaged","neg_apathetic","unclassified"]
-    counts = out_df["quadrant"].value_counts().reindex(order).fillna(0)
-    plt.figure(figsize=(7,4))
-    counts.plot(kind="bar")
-    plt.title("Quadrantes Valence × Arousal (Circumplex)")
-    plt.ylabel("Nº de posts"); plt.xticks(rotation=20, ha="right"); plt.tight_layout()
-    plt.savefig(out_png, dpi=140); plt.close()
+def plot_va_timeseries(agg: pd.DataFrame, out_png: str, title: str = "Sentiment Over Time"):
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
-def plot_va_timeseries(agg: pd.DataFrame, out_png: str, title: str):
-    fig, ax1 = plt.subplots(figsize=(10,5))
-    ax1.plot(agg["period"], agg["valence_z_mean"], label="Valence_z")
-    ax1.plot(agg["period"], agg["arousal_z_mean"], label="Arousal_z")
-    ax1.axhline(0.0, linestyle="--", linewidth=1)
-    ax1.set_ylabel("z-score"); ax1.set_xlabel("Tempo")
-    ax1.set_title(title); ax1.legend()
+    # --- Garantir que 'period' seja tz-naive ---
+    if agg["period"].dt.tz is not None:
+        agg["period"] = agg["period"].dt.tz_localize(None)
 
-    # >>> NOVO: mais marcas de data no eixo X
-    locator = mdates.AutoDateLocator(minticks=12, maxticks=20)
-    formatter = mdates.ConciseDateFormatter(locator)
-    ax1.xaxis.set_major_locator(locator)
-    ax1.xaxis.set_major_formatter(formatter)
-    for label in ax1.get_xticklabels():
-        label.set_rotation(0)
-        label.set_ha("center")
+    fig, ax1 = plt.subplots(figsize=(10, 5))
 
-    fig.tight_layout()
-    fig.savefig(out_png, dpi=140)
-    plt.close(fig)
+    # Plot the full valence z-score line
+    ax1.plot(agg["period"], agg["valence_z_mean"], label="Valence Z-score")
+    ax1.axhline(0.0, linestyle="--", linewidth=1, color="gray")
+    ax1.set_ylabel("Valence Z-score")
+    ax1.set_xlabel("Time")
+    ax1.set_title(f"{title} (ANEW Lexicon)")
 
+    # --- Consider peaks only before August ---
+    cutoff = pd.Timestamp(year=agg["period"].dt.year.max(), month=8, day=1)
+    agg_pre_aug = agg[agg["period"] < cutoff]
+    vals_pre_aug = agg_pre_aug["valence_z_mean"]
+    dates_pre_aug = agg_pre_aug["period"]
 
-def plot_legacy_mood(agg: pd.DataFrame, out_png: str, title: str):
-    fig, ax1 = plt.subplots(figsize=(10,5))
-    ax1.plot(agg["period"], agg["valence_mean"], label="Valência média (1–9)")
-    ax1.axhline(5.0, linestyle="--", linewidth=1)
-    ax1.set_ylabel("Valência média (1–9)"); ax1.set_xlabel("Tempo")
-    ax2 = ax1.twinx()
-    saldo = agg["pos_share"] - agg["neg_share"]
-    ax2.plot(agg["period"], saldo, linestyle=":", label="Pos - Neg (z)")
-    ax2.set_ylabel("Saldo (positivos - negativos)")
-    ax1.set_title(title)
+    # Two highest positive peaks
+    if len(vals_pre_aug) >= 2:
+        top2_idx = vals_pre_aug.nlargest(2).index
+        ax1.scatter(agg.loc[top2_idx, "period"], agg.loc[top2_idx, "valence_z_mean"],
+                    color='green', s=80, zorder=5, label="Top Positive Peaks")
+        for i in top2_idx:
+            ax1.annotate(agg.loc[i, "period"].strftime("%Y-%m-%d"),
+                         (agg.loc[i, "period"], agg.loc[i, "valence_z_mean"]),
+                         xytext=(0, 8), textcoords="offset points",
+                         ha="center", fontsize=9, color='green')
 
-    # >>> NOVO: mais marcas de data no eixo X
+    # Single lowest negative peak
+    if len(vals_pre_aug) >= 1:
+        neg_idx = vals_pre_aug.idxmin()
+        ax1.scatter(agg.loc[neg_idx, "period"], agg.loc[neg_idx, "valence_z_mean"],
+                    color='red', s=80, zorder=5, label="Lowest Negative Peak")
+        ax1.annotate(agg.loc[neg_idx, "period"].strftime("%Y-%m-%d"),
+                     (agg.loc[neg_idx, "period"], agg.loc[neg_idx, "valence_z_mean"]),
+                     xytext=(0, -12), textcoords="offset points",
+                     ha="center", fontsize=9, color='red')
+
+    ax1.legend()
+
+    # Format X-axis
     locator = mdates.AutoDateLocator(minticks=12, maxticks=20)
     formatter = mdates.ConciseDateFormatter(locator)
     ax1.xaxis.set_major_locator(locator)
@@ -278,63 +262,47 @@ def plot_legacy_mood(agg: pd.DataFrame, out_png: str, title: str):
 def run_pipeline(in_path: str, anew_path: str, out_dir: str, freq: str, use_tfidf: bool):
     os.makedirs(out_dir, exist_ok=True)
 
-    print(">> Lendo ANEW...")
+    print(">> Reading ANEW lexicon...")
     anew = load_anew(anew_path)
-    print(f"   {len(anew.table)} termos ANEW ativos (após filtros). Escalas normalizadas para 1–9.")
 
-    print(">> Lendo JSONL...")
+    print(">> Reading Reddit comments...")
     docs = load_reddit_jsonl(in_path)
-    print(f"   {len(docs)} documentos lidos.")
 
-    print(">> Tokenizando...")
-    tokens_list = [tokenize(t) for t in tqdm(docs["body"].tolist(), desc="tokenize")]
-    if use_tfidf:
-        print(">> Calculando TF-IDF...")
-        weights_list = compute_tfidf_weights(tokens_list)
-    else:
-        weights_list = [None] * len(tokens_list)
+    print(">> Tokenizing...")
+    tokens_list = [tokenize(t) for t in tqdm(docs["body"].tolist(), desc="tokenizing")]
+    weights_list = [None] * len(tokens_list)  # Using raw counts instead of TF-IDF
 
-    print(">> Pontuando documentos...")
+    print(">> Scoring documents...")
     scores = []
-    for toks, wts in tqdm(zip(tokens_list, weights_list), total=len(tokens_list), desc="score"):
-        v, a, d, mt, mk = score_doc(toks, anew, wts)
-        scores.append((v, a, d, mt, mk))
-    score_df = pd.DataFrame(scores, columns=["valence","arousal","dominance","matched_types","matched_tokens"])
+    for toks in tqdm(tokens_list, desc="scoring"):
+        v, mt = score_doc(toks, anew)
+        scores.append((v, mt))
 
-    out_comments = pd.concat([docs[["id","submission_id","created_dt","created_local","body"]], score_df], axis=1)
+    score_df = pd.DataFrame(scores, columns=["valence", "matched_types"])
 
-    # z-scores com base no próprio léxico ANEW
-    out_comments["valence_z"] = out_comments["valence"].apply(lambda x: z_score(x, anew.v_mean, anew.v_std))
-    out_comments["arousal_z"] = out_comments["arousal"].apply(lambda x: z_score(x, anew.a_mean, anew.a_std))
+    # Assign z-scores and polarity labels
+    score_df["valence_z"] = score_df["valence"].apply(lambda x: z_score(x, anew.v_mean, anew.v_std))
+    score_df["polarity_z"] = score_df["valence_z"].map(polarity_from_vz)
 
-    # Rótulos (abordagem intermediária)
-    out_comments["polarity_z"] = out_comments["valence_z"].map(polarity_from_vz)
-    out_comments["quadrant"]   = out_comments.apply(lambda r: quadrant_from_vz_az(r["valence_z"], r["arousal_z"]), axis=1)
-
-    # Export detalhado
+    # Output the scored documents
+    out_comments = pd.concat([docs[["id", "submission_id", "created_dt", "created_local", "body"]], score_df], axis=1)
     out_comments.to_csv(os.path.join(out_dir, "comments_scored.csv"), index=False)
 
-    print(">> Agregando no tempo...")
+    print(">> Aggregating sentiment over time...")
     agg = aggregate_time(out_comments, freq=freq)
-    agg.to_csv(os.path.join(out_dir, "mood_timeseries.csv"), index=False)
+    agg.to_csv(os.path.join(out_dir, "sentiment_timeseries.csv"), index=False)
 
-    print(">> Gerando figuras...")
-    plot_polarity_bar(out_comments, os.path.join(out_dir, "polarity_bar.png"))
-    plot_quadrants_bar(out_comments, os.path.join(out_dir, "quadrant_bar.png"))
-    plot_va_timeseries(agg, os.path.join(out_dir, "va_timeseries.png"),
-                       "Evolução diária de Valence_z e Arousal_z (ANEW)")
-    plot_legacy_mood(agg, os.path.join(out_dir, "mood_figure.png"),
-                     "Termômetro de humor (ANEW)")
+    print(">> Generating visualizations...")
+    plot_polarity_bar(
+        out_comments, 
+        os.path.join(out_dir, "polarity_bar_ANEW.png")  # <- added ANEW
+    )
+    plot_va_timeseries(
+    agg, 
+    os.path.join(out_dir, "sentiment_timeseries_ANEW.png"),  # <- added ANEW
+    "Political Sentiment (Valence)"
+)
 
-    # Relatório rápido de cobertura
-    coverage = {
-        "docs_total": int(len(out_comments)),
-        "docs_com_pontuacao": int(out_comments["polarity_z"].ne("unscored").sum()),
-        "tokens_medios_cobertos": float(out_comments["matched_tokens"].replace(0, np.nan).mean()),
-        "tipos_medios_cobertos": float(out_comments["matched_types"].replace(0, np.nan).mean()),
-    }
-    pd.DataFrame([coverage]).to_csv(os.path.join(out_dir, "coverage_report.csv"), index=False)
-    print(">> Concluído. Saídas em:", os.path.abspath(out_dir))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -342,7 +310,7 @@ def main():
     ap.add_argument("--anew", dest="anew_path", default=DEFAULT_ANEW_PATH)
     ap.add_argument("--out", dest="out_dir", default=DEFAULT_OUT_DIR)
     ap.add_argument("--freq", dest="freq", default=DEFAULT_FREQ, help="D, W, M etc.")
-    ap.add_argument("--tfidf", action="store_true", help="usa TF-IDF (senão usa frequência)")
+    ap.add_argument("--tfidf", action="store_true", help="use TF-IDF (otherwise uses frequency)")
     args = ap.parse_args()
     run_pipeline(str(args.in_path), str(args.anew_path), str(args.out_dir), str(args.freq), args.tfidf)
 
